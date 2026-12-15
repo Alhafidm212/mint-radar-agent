@@ -147,12 +147,23 @@ def _get_json(url: str, timeout: float = 8.0) -> dict:
         return json.loads(resp.read().decode())
 
 
+RPC_FALLBACKS = [
+    "https://bsc-dataseed1.bnbchain.org",
+    "https://bsc-dataseed2.bnbchain.org",
+    "https://bsc-rpc.publicnode.com",
+]
+
+
 def rpc(method: str, params: list):
+    # One dead public RPC must not kill the hire: walk the fallback list
+    # (5s each) instead of retrying the same endpoint three times.
+    endpoints = [BSC_RPC] + [u for u in RPC_FALLBACKS if u != BSC_RPC]
     last_exc: Exception | None = None
-    for _ in range(3):  # public RPCs drop connections; retry before failing
+    for url in endpoints:
         try:
-            out = _post_json(BSC_RPC, {"jsonrpc": "2.0", "id": 1,
-                                        "method": method, "params": params})
+            out = _post_json(url, {"jsonrpc": "2.0", "id": 1,
+                                   "method": method, "params": params},
+                             timeout=5.0)
             break
         except Exception as exc:
             last_exc = exc
@@ -476,10 +487,70 @@ def format_report(facts: dict, parts: dict, lost: list[str],
     return "\n".join(lines)
 
 
+SCORE_EXPLAINER = (
+    "How the 100-point score works — points only for what is proved "
+    "on-chain, lost points always listed:\n"
+    "• Security /30 — verified source, no upgradeable proxy, no dangerous "
+    "owner controls (pause/blacklist/upgrade/mint), owner renounced.\n"
+    "• Protection /25 — no withdraw() draining raised funds, mint price and "
+    "supply cap readable on-chain, contract not paused.\n"
+    "• Anti-manipulation /20 — owner renounced, no fee/tax/price setters, "
+    "no blacklist, minted supply within cap.\n"
+    "• Transparency /15 — verified source, readable name/symbol, readable "
+    "price.\n"
+    "• Market /10 — something minted, ≥10% of cap minted, contract holds a "
+    "balance. Holder spread needs an indexer, so those points are never "
+    "faked.\n"
+    "Paste a BSC/EVM contract address (0x + 40 hex chars) and I'll score it."
+)
+
+
+def _direct_answer(text: str, facts: dict) -> str | None:
+    """Lead line answering the exact question asked, before the full report."""
+    t = (text or "").lower()
+    if any(w in t for w in ("free", "gratis", "price", "harga", "cost")):
+        return f"Direct answer: {free_label(facts)}."
+    if "owner" in t or "pemilik" in t:
+        owner = facts.get("owner")
+        if not owner:
+            return "Direct answer: owner() is unreadable on this contract."
+        return (f"Direct answer: owner is {owner}"
+                + (" (renounced)." if facts.get("owner_renounced")
+                   else " (not renounced)."))
+    if "paused" in t or "pause" in t:
+        p = facts.get("paused")
+        return ("Direct answer: paused() is unreadable on this contract."
+                if p is None else
+                f"Direct answer: the contract is {'PAUSED' if p else 'not paused'}.")
+    if any(w in t for w in ("minted", "supply", "how many", "berapa")):
+        ts, cap = facts.get("total_supply"), facts.get("max_supply")
+        if ts is None:
+            return "Direct answer: totalSupply() is unreadable on this contract."
+        return (f"Direct answer: {ts:,} minted"
+                + (f" of {cap:,} cap ({ts / cap:.0%})." if cap else "."))
+    return None
+
+
 def handle_text(text: str) -> str:
-    """One hire = one scan. Also answers help / scan-latest style prompts."""
-    m = ADDR_RE.search(text or "")
+    """One hire = one scan. Also answers help / explain / bad-address prompts."""
+    text = text or ""
+    m = ADDR_RE.search(text)
     if not m:
+        low = text.lower()
+        if any(w in low for w in ("explain", "score", "skor", "rubric",
+                                  "how do you", "cara nilai")):
+            return SCORE_EXPLAINER
+        if re.search(r"0x[0-9a-fA-F]{1,39}\b", text):
+            return ("That address is too short: a BSC/EVM contract address is "
+                    "0x followed by exactly 40 hex characters. Paste the full "
+                    "address and I'll scan it — no score invented from a "
+                    "partial address.")
+        if any(w in low for w in ("solana", "bitcoin", "btc", "tron",
+                                  "non-evm", "another chain")):
+            return ("I scan BSC/EVM contracts only (chain 56 by default) — "
+                    "Solana/Bitcoin/other non-EVM addresses can't be read "
+                    "with eth_call, so I won't fake a score for them. Paste "
+                    "a 0x… contract address instead.")
         return (
             "I'm Mint Radar Agent. Hire me to vet an AI-agent NFT mint before "
             "you touch it: paste a BSC/EVM contract address (0x…) and I'll "
@@ -496,7 +567,9 @@ def handle_text(text: str) -> str:
                 "No score invented — try again in a minute.")
     parts, lost = score(facts)
     verdict = nebius_verdict(facts, parts, lost)
-    return format_report(facts, parts, lost, verdict, time.time() - started)
+    report = format_report(facts, parts, lost, verdict, time.time() - started)
+    direct = _direct_answer(text, facts)
+    return f"{direct}\n\n{report}" if direct else report
 
 
 # --------------------------------------------------------------------------

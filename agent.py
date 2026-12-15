@@ -512,7 +512,10 @@ try:
         chat_protocol_spec,
     )
 
-    agent = Agent(name="mint-radar-agent", mailbox=True)
+    try:
+        agent  # noqa: B018 — provided by Agentverse hosted runtime
+    except NameError:
+        agent = Agent(name="mint-radar-agent", mailbox=True)
     chat_proto = Protocol(spec=chat_protocol_spec)
 
     def _text_chat(text: str) -> ChatMessage:
